@@ -62,11 +62,59 @@ list_devices() {
     local type="${1:-all}"
     log "Listing Bluetooth devices ($type)..."
     
-    local result=$(api_call "GET" "?type=$type")
+    if [[ "$type" == "scan" ]]; then
+        local result=$(api_call "GET" "scan")
+    else
+        local result=$(api_call "GET" "?type=$type")
+    fi
+    
     if [[ $? -eq 0 ]]; then
         format_output "$result"
     else
         error "Failed to retrieve devices"
+        return 1
+    fi
+}
+
+# Pair with device
+pair_device() {
+    local identifier="$1"
+    
+    if [[ -z "$identifier" ]]; then
+        error "Device MAC or name required"
+        return 1
+    fi
+    
+    log "Pairing with Bluetooth device: $identifier"
+    
+    # First, try to find the device by MAC or name
+    local devices=$(api_call "GET" "scan")
+    local mac=""
+    
+    if echo "$devices" | grep -q "\"mac\":\"$identifier\""; then
+        mac="$identifier"
+    else
+        # Try to find by name
+        mac=$(echo "$devices" | grep -B1 -i "\"name\":\"[^\"]*$identifier[^\"]*\"" | grep "\"mac\"" | cut -d'"' -f4 | head -1)
+    fi
+    
+    if [[ -z "$mac" ]]; then
+        error "Device '$identifier' not found. Make sure it's discoverable."
+        return 1
+    fi
+    
+    local result=$(api_call "POST" "pair/$mac")
+    if [[ $? -eq 0 ]]; then
+        format_output "$result"
+        
+        if echo "$result" | grep -q '"success":true'; then
+            log "Successfully paired with device"
+        else
+            error "Pairing failed"
+            return 1
+        fi
+    else
+        error "Failed to pair with device"
         return 1
     fi
 }
@@ -83,22 +131,26 @@ connect_device() {
     log "Connecting to Bluetooth device: $identifier"
     
     # First, try to find the device by MAC or name
-    local devices=$(api_call "GET" "?type=paired")
+    local devices=$(api_call "GET" "?type=all")
     local mac=""
     
     if echo "$devices" | grep -q "\"mac\":\"$identifier\""; then
         mac="$identifier"
     else
         # Try to find by name
-        mac=$(echo "$devices" | grep -o "\"name\":\"[^\"]*$identifier[^\"]*\"" | cut -d'"' -f4 | head -1)
-        if [[ -z "$mac" ]]; then
-            mac=$(echo "$devices" | grep -B1 -i "\"name\":\"[^\"]*$identifier[^\"]*\"" | grep "\"mac\"" | cut -d'"' -f4 | head -1)
-        fi
+        mac=$(echo "$devices" | grep -B1 -i "\"name\":\"[^\"]*$identifier[^\"]*\"" | grep "\"mac\"" | cut -d'"' -f4 | head -1)
     fi
     
     if [[ -z "$mac" ]]; then
-        error "Device '$identifier' not found in paired devices"
-        return 1
+        # Try scanning for the device
+        warn "Device '$identifier' not found in paired devices. Scanning..."
+        local scan_result=$(api_call "GET" "scan")
+        mac=$(echo "$scan_result" | grep -B1 -i "\"name\":\"[^\"]*$identifier[^\"]*\"" | grep "\"mac\"" | cut -d'"' -f4 | head -1)
+        
+        if [[ -z "$mac" ]]; then
+            error "Device '$identifier' not found. Make sure it's discoverable."
+            return 1
+        fi
     fi
     
     local result=$(api_call "POST" "connect/$mac")
@@ -241,9 +293,12 @@ USAGE:
 
 COMMANDS:
     list [type]           List Bluetooth devices
-                          type: all, paired, connected, discovered (default: all)
+                          type: all, paired, connected, discovered, scan (default: all)
     
-    connect <identifier>  Connect to device and switch audio output
+    pair <identifier>     Pair with device
+                          identifier: MAC address or device name
+    
+    connect <identifier>  Connect to device and switch audio output (auto-pairs if needed)
                           identifier: MAC address or device name
     
     disconnect <identifier> Disconnect from device and switch to local audio
@@ -257,8 +312,11 @@ COMMANDS:
     help                  Show this help message
 
 EXAMPLES:
-    bt-cli list paired                    # List paired devices
-    bt-cli connect "JBL Flip 6"          # Connect by name
+    bt-cli list scan                    # Scan for discoverable devices
+    bt-cli list paired                   # List paired devices
+    bt-cli pair "JBL Flip 6"            # Pair by name
+    bt-cli pair AA:BB:CC:DD:EE:FF       # Pair by MAC
+    bt-cli connect "JBL Flip 6"          # Connect by name (auto-pairs)
     bt-cli connect AA:BB:CC:DD:EE:FF     # Connect by MAC
     bt-cli status "JBL Flip 6"           # Show device status
     bt-cli disconnect "JBL Flip 6"       # Disconnect
@@ -275,6 +333,9 @@ main() {
     case "$command" in
         "list")
             list_devices "$2"
+            ;;
+        "pair")
+            pair_device "$2"
             ;;
         "connect")
             connect_device "$2"

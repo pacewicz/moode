@@ -70,6 +70,33 @@ find_device() {
     echo "$devices"
 }
 
+# Scan for devices
+scan_devices() {
+    log "Scanning for devices (10 seconds)..."
+    $SU_CMD $MOODE_UTIL_DIR/blu-control.sh -s >/dev/null 2>&1
+}
+
+# Pair with device
+pair_device() {
+    local mac="$1"
+    local name="$2"
+    
+    log "Pairing with $name ($mac)..."
+    
+    # Initialize controller if needed
+    $SU_CMD $MOODE_UTIL_DIR/blu-control.sh -i >/dev/null 2>&1
+    
+    # Pair using blu-control.sh
+    if $SU_CMD $MOODE_UTIL_DIR/blu-control.sh -P "$mac" >/dev/null 2>&1; then
+        sleep 2
+        log "Successfully paired with $name"
+        return 0
+    else
+        error "Failed to pair with $name"
+        return 1
+    fi
+}
+
 # Get device MAC from devices list
 get_device_mac() {
     local devices="$1"
@@ -97,23 +124,43 @@ get_connection_status() {
     echo "$status"
 }
 
-# Get device battery level
+# Get device battery level using D-Bus
 get_battery_level() {
     local mac="$1"
     local battery=""
     
-    # Try to get battery info via bluetoothctl
+    # Convert MAC to D-Bus path format
+    local dbus_path="/org/bluez/hci0/dev_${mac//:/_}"
+    
+    # Try D-Bus method first (more reliable)
+    if command -v gdbus >/dev/null 2>&1; then
+        battery=$(gdbus call --system --dest org.bluez --object-path "$dbus_path" \
+            --method org.freedesktop.DBus.Properties.Get org.bluez.Battery1 Percentage 2>/dev/null)
+        
+        if [[ $? -eq 0 && -n "$battery" ]]; then
+            # Extract hex value and convert to decimal
+            battery=$(echo "$battery" | grep -o "0x[0-9a-fA-F]*" | xargs -I{} printf "%d\n" {} 2>/dev/null)
+            if [[ -n "$battery" && "$battery" =~ ^[0-9]+$ ]]; then
+                echo "$battery"
+                return
+            fi
+        fi
+    fi
+    
+    # Fallback to bluetoothctl method
     battery=$(echo -e "info $mac\nquit" | bluetoothctl 2>/dev/null | grep "Battery:" | awk '{print $2}')
     
     if [[ -n "$battery" ]]; then
         echo "$battery"
     else
-        # Try alternative method using upower if available
+        # Try upower if available
         if command -v upower >/dev/null 2>&1; then
             local device_path=$(upower -e | grep "$mac" | head -1)
             if [[ -n "$device_path" ]]; then
                 battery=$(upower -i "$device_path" 2>/dev/null | grep "percentage" | awk '{print $2}' | sed 's/%//')
                 echo "$battery"
+            else
+                echo "N/A"
             fi
         else
             echo "N/A"
@@ -121,7 +168,7 @@ get_battery_level() {
     fi
 }
 
-# Connect to Bluetooth device
+# Connect to Bluetooth device (with auto-pairing)
 connect_device() {
     local mac="$1"
     local name="$2"
@@ -130,6 +177,18 @@ connect_device() {
     
     # Initialize controller if needed
     $SU_CMD $MOODE_UTIL_DIR/blu-control.sh -i >/dev/null 2>&1
+    
+    # Check if device is paired
+    local paired_devices=$(echo -e "devices Paired\nquit" | bluetoothctl 2>/dev/null | grep "^Device" | grep "$mac")
+    
+    if [[ -z "$paired_devices" ]]; then
+        log "Device not paired, attempting to pair first..."
+        if ! pair_device "$mac" "$name"; then
+            error "Pairing failed, cannot connect"
+            return 1
+        fi
+        sleep 2
+    fi
     
     # Connect to device
     if $SU_CMD $MOODE_UTIL_DIR/blu-control.sh -C "$mac" >/dev/null 2>&1; then
@@ -247,28 +306,57 @@ main() {
     local action="${2:-status}"
     
     if [[ -z "$target" ]]; then
-        echo "Usage: $0 <MAC|NAME> [connect|disconnect|status|battery]"
+        echo "Usage: $0 <MAC|NAME> [connect|disconnect|status|battery|pair|scan]"
         echo ""
         echo "Actions:"
-        echo "  connect   - Connect to device and switch audio output"
+        echo "  connect   - Connect to device (auto-pairs if needed) and switch audio output"
         echo "  disconnect - Disconnect from device and switch to local audio"
         echo "  status    - Show connection status and battery level"
         echo "  battery   - Show battery level only"
+        echo "  pair      - Pair with device only"
+        echo "  scan      - Scan for discoverable devices"
         echo ""
         echo "Examples:"
         echo "  $0 'JBL Flip 6' connect"
         echo "  $0 AA:BB:CC:DD:EE:FF status"
         echo "  $0 my-speaker battery"
+        echo "  $0 AA:BB:CC:DD:EE:FF pair"
+        echo "  $0 scan"
         exit 1
     fi
     
     check_permissions
     
+    # Special handling for scan command
+    if [[ "$action" == "scan" ]]; then
+        scan_devices
+        echo ""
+        echo "Discovered devices:"
+        local devices=$(find_device "")
+        if [[ -z "$devices" ]]; then
+            echo "No devices found"
+        else
+            echo "$devices"
+        fi
+        exit 0
+    fi
+    
     # Find the device
     local devices=$(find_device "$target")
     if [[ -z "$devices" ]]; then
-        error "Device '$target' not found. Make sure it's paired or discoverable."
-        exit 1
+        if [[ "$action" == "pair" || "$action" == "connect" ]]; then
+            warn "Device '$target' not found. Scanning for devices..."
+            scan_devices
+            echo ""
+            local devices=$(find_device "$target")
+            if [[ -z "$devices" ]]; then
+                error "Device '$target' still not found after scanning. Make sure it's discoverable."
+                exit 1
+            fi
+        else
+            error "Device '$target' not found. Make sure it's paired or discoverable."
+            exit 1
+        fi
     fi
     
     # Get device MAC and name
@@ -296,6 +384,9 @@ main() {
             disconnect_device "$mac" "$name"
             switch_to_local
             ;;
+        "pair")
+            pair_device "$mac" "$name"
+            ;;
         "status")
             show_status "$mac" "$name"
             ;;
@@ -305,7 +396,7 @@ main() {
             ;;
         *)
             error "Unknown action: $action"
-            echo "Valid actions: connect, disconnect, status, battery"
+            echo "Valid actions: connect, disconnect, status, battery, pair, scan"
             exit 1
             ;;
     esac

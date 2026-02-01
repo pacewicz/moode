@@ -9,19 +9,27 @@ This repository contains two approaches for automating Bluetooth speaker connect
 
 ### Features
 - Connect/disconnect Bluetooth speakers by MAC address or name
-- Check connection status and battery level
+- Pair with devices (auto-pairs during connection if needed)
+- Check connection status and battery level using D-Bus
 - Automatically switch audio output between Local and Bluetooth
 - Works entirely via SSH without web interface
 - Handles both paired and discovered devices
+- Scan for discoverable devices
 
 ### Usage Examples
 
 ```bash
-# Connect to speaker by name and switch audio output
+# Scan for discoverable devices
+./bt-speaker-control.sh scan
+
+# Connect to speaker by name and switch audio output (auto-pairs if needed)
 ./bt-speaker-control.sh "JBL Flip 6" connect
 
 # Connect by MAC address
 ./bt-speaker-control.sh AA:BB:CC:DD:EE:FF connect
+
+# Pair with device only
+./bt-speaker-control.sh "JBL Flip 6" pair
 
 # Check status and battery level
 ./bt-speaker-control.sh "JBL Flip 6" status
@@ -50,11 +58,13 @@ sudo chmod +x /usr/local/bin/bt-speaker-control.sh
 - `bt-cli.sh` - Command-line interface using the API
 
 ### Features
-- RESTful API endpoints for web integration
+- RESTful API endpoints for Bluetooth management
 - Command-line interface with JSON output
+- Pair with devices and auto-pair during connection
 - Better integration with moOde's session management
 - Supports all moOde audio output modes
 - Proper error handling and status reporting
+- Battery level detection using D-Bus
 
 ### API Endpoints
 
@@ -62,8 +72,10 @@ sudo chmod +x /usr/local/bin/bt-speaker-control.sh
 GET  /bt-api.php              - List all devices
 GET  /bt-api.php?type=paired - List paired devices
 GET  /bt-api.php?type=connected - List connected devices
+GET  /bt-api.php/scan         - Scan for discoverable devices
 GET  /bt-api.php/{mac}        - Get device status
-POST /bt-api.php/connect/{mac} - Connect to device
+POST /bt-api.php/pair/{mac}   - Pair with device
+POST /bt-api.php/connect/{mac} - Connect to device (auto-pairs)
 POST /bt-api.php/disconnect/{mac} - Disconnect from device
 GET  /bt-api.php/audio        - Get audio output status
 POST /bt-api.php/audio        - Set audio output
@@ -72,10 +84,16 @@ POST /bt-api.php/audio        - Set audio output
 ### CLI Usage Examples
 
 ```bash
+# Scan for discoverable devices
+./bt-cli.sh list scan
+
 # List paired devices
 ./bt-cli.sh list paired
 
-# Connect to device
+# Pair with device
+./bt-cli.sh pair "JBL Flip 6"
+
+# Connect to device (auto-pairs if needed)
 ./bt-cli.sh connect "JBL Flip 6"
 
 # Check status

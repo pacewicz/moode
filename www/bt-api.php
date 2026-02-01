@@ -79,10 +79,67 @@ class BluetoothAPI {
     }
     
     /**
-     * Connect to a Bluetooth device
+     * Scan for discoverable devices
+     */
+    public function scanDevices() {
+        sysCmd('/var/www/util/blu-control.sh -s >/dev/null 2>&1');
+        sleep(1);
+        $result = sysCmd('/var/www/util/blu-control.sh -l');
+        
+        $devices = [];
+        foreach ($result as $line) {
+            if (strpos($line, '**') === 0 && !empty(trim(substr($line, 2)))) {
+                $parts = explode(' ', trim(substr($line, 2)), 3);
+                if (count($parts) >= 2) {
+                    $mac = $parts[0];
+                    $name = isset($parts[2]) ? $parts[2] : $parts[1];
+                    
+                    $devices[] = [
+                        'mac' => $mac,
+                        'name' => $name,
+                        'paired' => false,
+                        'connected' => false
+                    ];
+                }
+            }
+        }
+        
+        return $devices;
+    }
+    
+    /**
+     * Pair with a Bluetooth device
+     */
+    public function pairDevice($mac) {
+        // Initialize controller
+        sysCmd('/var/www/util/blu-control.sh -i >/dev/null 2>&1');
+        
+        // Pair using blu-control.sh
+        $result = sysCmd("/var/www/util/blu-control.sh -P \"$mac\"");
+        
+        // Wait for pairing to complete
+        sleep(2);
+        
+        // Check if device is now paired
+        $devices = $this->getDevices('paired');
+        foreach ($devices as $device) {
+            if ($device['mac'] === $mac) {
+                return [
+                    'success' => true,
+                    'message' => "Successfully paired with {$device['name']}",
+                    'device' => $device
+                ];
+            }
+        }
+        
+        throw new Exception("Failed to pair with device");
+    }
+    
+    /**
+     * Connect to a Bluetooth device (with auto-pairing)
      */
     public function connectDevice($mac) {
-        // Verify device exists
+        // Check if device is paired
         $devices = $this->getDevices('paired');
         $device = null;
         
@@ -93,8 +150,27 @@ class BluetoothAPI {
             }
         }
         
+        // If not paired, try to pair first
         if (!$device) {
-            throw new Exception("Device not found in paired devices");
+            // Try to find in discovered devices
+            $discovered = $this->scanDevices();
+            foreach ($discovered as $d) {
+                if ($d['mac'] === $mac) {
+                    $device = $d;
+                    break;
+                }
+            }
+            
+            if (!$device) {
+                throw new Exception("Device not found. Make sure it's discoverable.");
+            }
+            
+            // Try to pair
+            $pairResult = $this->pairDevice($mac);
+            if (!$pairResult['success']) {
+                throw new Exception("Failed to pair with device");
+            }
+            $device = $pairResult['device'];
         }
         
         // Connect using blu-control.sh
@@ -111,6 +187,10 @@ class BluetoothAPI {
             // Switch audio output to Bluetooth
             phpSession('write', 'audioout', 'Bluetooth');
             setAudioOut('Bluetooth');
+            
+            // Update device info with current status
+            $device['connected'] = true;
+            $device['battery'] = $this->getBatteryLevel($mac);
             
             return [
                 'success' => true,
@@ -213,14 +293,28 @@ class BluetoothAPI {
     }
     
     /**
-     * Get battery level for device
+     * Get battery level for device using D-Bus
      */
     private function getBatteryLevel($mac) {
-        // Try bluetoothctl first
-        $battery = sysCmd("echo -e \"info $mac\\nquit\" | bluetoothctl | grep \"Battery:\" | awk '{print \$2}'");
+        // Convert MAC to D-Bus path format
+        $dbus_path = "/org/bluez/hci0/dev_" . str_replace(":", "_", $mac);
         
-        if (!empty($battery[0])) {
-            return trim($battery[0]);
+        // Try D-Bus method first (more reliable)
+        $battery = sysCmd("gdbus call --system --dest org.bluez --object-path \"$dbus_path\" --method org.freedesktop.DBus.Properties.Get org.bluez.Battery1 Percentage 2>/dev/null");
+        
+        if (!empty($battery[0]) && preg_match('/0x[0-9a-fA-F]+/', $battery[0], $matches)) {
+            $hex_value = $matches[0];
+            $decimal_value = hexdec($hex_value);
+            if ($decimal_value >= 0 && $decimal_value <= 100) {
+                return $decimal_value;
+            }
+        }
+        
+        // Fallback to bluetoothctl method
+        $battery = sysCmd("echo -e \"info $mac\\nquit\" | bluetoothctl 2>/dev/null | grep \"Battery:\" | awk '{print \$2}'");
+        
+        if (!empty($battery[0]) && is_numeric($battery[0])) {
+            return (int)$battery[0];
         }
         
         // Try upower if available
@@ -228,8 +322,8 @@ class BluetoothAPI {
             $device_path = sysCmd("upower -e | grep \"$mac\" | head -1");
             if (!empty($device_path[0])) {
                 $battery_info = sysCmd("upower -i \"{$device_path[0]}\" | grep \"percentage\" | awk '{print \$2}' | sed 's/%//'");
-                if (!empty($battery_info[0])) {
-                    return trim($battery_info[0]);
+                if (!empty($battery_info[0]) && is_numeric($battery_info[0])) {
+                    return (int)$battery_info[0];
                 }
             }
         }
@@ -256,6 +350,9 @@ try {
                 // List devices
                 $type = $_GET['type'] ?? 'all';
                 $response = $api->getDevices($type);
+            } elseif ($path_parts[0] === 'scan') {
+                // Scan for devices
+                $response = $api->scanDevices();
             } elseif ($path_parts[0] === 'status' && !empty($path_parts[1])) {
                 // Get device status
                 $response = $api->getDeviceStatus($path_parts[1]);
@@ -271,7 +368,10 @@ try {
         case 'POST':
             $input = json_decode(file_get_contents('php://input'), true);
             
-            if ($path_parts[0] === 'connect' && !empty($path_parts[1])) {
+            if ($path_parts[0] === 'pair' && !empty($path_parts[1])) {
+                // Pair with device
+                $response = $api->pairDevice($path_parts[1]);
+            } elseif ($path_parts[0] === 'connect' && !empty($path_parts[1])) {
                 // Connect to device
                 $response = $api->connectDevice($path_parts[1]);
             } elseif ($path_parts[0] === 'disconnect' && !empty($path_parts[1])) {
